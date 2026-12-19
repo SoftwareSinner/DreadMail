@@ -25,6 +25,7 @@ import subprocess
 import sys
 import textwrap
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -120,12 +121,97 @@ TAGLINES = [
 ]
 
 
+def term_size():
+    s = shutil.get_terminal_size((80, 24))
+    return s.columns, s.lines
+
+
 def term_width():
-    return shutil.get_terminal_size((80, 24)).columns
+    return term_size()[0]
+
+
+def refresh_layout():
+    """Fit the layout width to the current terminal."""
+    global WIDTH
+    cols, _ = term_size()
+    WIDTH = max(46, min(68, cols - 1))
 
 
 def clear():
-    os.system("cls" if os.name == "nt" else "clear")
+    """Clear the screen AND the scrollback so old frames can never pile up."""
+    sys.stdout.write("\033[3J\033[2J\033[H")
+    sys.stdout.flush()
+
+
+# ---------- text safety and display-width helpers ----------
+_STRIP = {"\ufe0f", "\ufe0e"}
+
+
+def clean(s, keep_nl=False):
+    """Remove control characters (incl. terminal escape codes) from untrusted text."""
+    s = str(s).replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    ")
+    if not keep_nl:
+        s = s.replace("\n", " ")
+    return "".join(ch for ch in s
+                   if ch not in _STRIP
+                   and (ch == "\n" or unicodedata.category(ch)[0] != "C"))
+
+
+def _cw(ch):
+    if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me"):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def dwidth(s):
+    """Width of a string in terminal cells (emoji and CJK take two)."""
+    return sum(_cw(ch) for ch in s)
+
+
+def fit(s, n):
+    """Single-line, sanitized text truncated to at most n terminal cells."""
+    if n <= 0:
+        return ""
+    s = " ".join(clean(s).split())
+    if dwidth(s) <= n:
+        return s
+    out, w = "", 0
+    for ch in s:
+        c = _cw(ch)
+        if w + c > n - 1:
+            break
+        out += ch
+        w += c
+    return out + ("~" if SAFE else "…")
+
+
+def pad_to(s, n):
+    return s + " " * max(0, n - dwidth(s))
+
+
+def fitpad(s, n):
+    return pad_to(fit(s, n), n)
+
+
+def wrap_dw(text, width):
+    """Word-wrap by terminal cells. Always returns at least one line."""
+    width = max(8, width)
+    out, line, w = [], "", 0
+    for ch in text:
+        c = _cw(ch)
+        if w + c > width:
+            cut = line.rfind(" ")
+            if cut > 0:
+                out.append(line[:cut])
+                line = line[cut + 1:]
+            else:
+                out.append(line)
+                line = ""
+            w = dwidth(line)
+        line += ch
+        w += c
+    out.append(line)
+    return out
 
 
 def slow(text, delay=0.004):
@@ -173,17 +259,27 @@ def divider(color=DPURP):
 
 
 def banner(full=True):
+    """Header. Size adapts to the terminal so a screen never overflows it."""
     clear()
-    if full:
+    refresh_layout()
+    _, rows = term_size()
+    level = 0
+    if WIDTH >= 66 and rows >= 34:
+        level = 2 if (full and rows >= 46) else 1
+    if level == 2:
         for line, col in zip(SKULL, SKULL_COLORS):
             colored = line.replace(EYE, f"{EMBER}{EYE}{c256(col)}")
             pad = " " * ((WIDTH - len(line)) // 2)
             print(f"{pad}{c256(col)}{colored}{X}")
-    for line, col in zip(TITLE, TITLE_COLORS):
-        print(c256(col) + B + line.center(WIDTH) + X)
-    sub = f"{ICON} T H E   D A R K   P O S T   O F   T H E   V O I D {ICON}"
-    print(f"{DPURP}{sub.center(WIDTH)}{X}")
-    print(f"{CRIM}{B}{('~ ' + random.choice(TAGLINES) + ' ~').center(WIDTH)}{X}")
+    if level >= 1:
+        for line, col in zip(TITLE, TITLE_COLORS):
+            print(c256(col) + B + line.center(WIDTH) + X)
+        sub = f"{ICON} T H E   D A R K   P O S T   O F   T H E   V O I D {ICON}"
+        print(f"{DPURP}{sub.center(WIDTH)}{X}")
+    else:
+        print(f"{PURP}{B}{(ICON + ' D R E A D M A I L ' + ICON).center(WIDTH)}{X}")
+    tag = fit("~ " + random.choice(TAGLINES) + " ~", WIDTH)
+    print(f"{CRIM}{B}{tag.center(WIDTH)}{X}")
     divider()
 
 
@@ -193,11 +289,11 @@ def box(title, rows):
     inner = WIDTH - 2
     print(f"{DPURP}{tl}{h * inner}{tr}{X}")
     if title:
-        t = f" {ICON} {title} {ICON} "
+        t = f" {ICON} {fit(title, inner - 6)} {ICON} "
         print(f"{DPURP}{v}{X}{PURP}{B}{t.center(inner)}{X}{DPURP}{v}{X}")
         print(f"{DPURP}{ml}{h3 * inner}{mr}{X}")
     for plain, colored in rows:
-        pad = max(0, inner - 2 - len(plain))
+        pad = max(0, inner - 2 - dwidth(plain))
         print(f"{DPURP}{v}{X} {colored}{' ' * pad} {DPURP}{v}{X}")
     print(f"{DPURP}{bl}{h2 * inner}{br}{X}")
 
@@ -283,6 +379,8 @@ def http(method, url, data=None, headers=None):
 
 
 def fmt_time(value):
+    if value in (None, "", 0, "0"):
+        return "-"
     try:
         if isinstance(value, (int, float)) or str(value).isdigit():
             n = int(value)
@@ -357,7 +455,8 @@ class Guerrilla(Provider):
                 "address": f"{local}@{domain or self.domains[0]}"}
 
     def list_messages(self, st):
-        d = self._call("check_email", st["token"], seq=0)
+        # get_email_list returns the whole inbox every time (check_email only returns new mail once)
+        d = self._call("get_email_list", st["token"], offset=0)
         return [{"id": str(m["mail_id"]), "from": m.get("mail_from", ""),
                  "subject": m.get("mail_subject", ""),
                  "date": fmt_time(m.get("mail_timestamp")),
@@ -395,7 +494,12 @@ class MailTm(Provider):
         local = handle or random_name()
         address = f"{local}@{members[0]['domain']}"
         password = secrets.token_urlsafe(14)
-        acct = http("POST", f"{self.base}/accounts", {"address": address, "password": password})
+        try:
+            acct = http("POST", f"{self.base}/accounts", {"address": address, "password": password})
+        except ApiError as exc:
+            if "422" in str(exc):
+                raise ApiError("that name is already taken or not allowed - pick another")
+            raise
         tok = http("POST", f"{self.base}/token", {"address": address, "password": password})
         return {"address": address, "password": password,
                 "token": tok["token"], "id": acct["id"]}
@@ -537,7 +641,7 @@ def current():
     session = load_session()
     prov = PROVIDER_MAP.get(session.get("provider")) if session else None
     if not prov:
-        err("No vessel exists. Summon one first (option 1).")
+        err("You don't have a temp email yet. Press 1 on the main menu to create one.")
         return None, None
     return session, prov
 
@@ -548,7 +652,7 @@ def extract_links(body):
     links += re.findall(r"https?://[^\s<>\"']+", body)
     seen, out = set(), []
     for link in links:
-        link = html.unescape(link)
+        link = clean(html.unescape(link))
         if link.startswith(("http://", "https://")) and link not in seen:
             seen.add(link)
             out.append(link)
@@ -598,77 +702,79 @@ def choose(title, options, default=1):
 def action_summon():
     banner(full=False)
     if load_session():
-        warn("A vessel already exists. Summoning another replaces it.")
-        warn("(Banish the old one first if you want it wiped from the service.)")
+        warn("You already have a temp email. Creating a new one replaces it.")
+        warn("(Use option 8 first if you want the old one deleted from its service.)")
         if prompt("continue? [y/N]").lower() != "y":
             return
         print()
-    labels = [f"{p.name}  {DIM}{p.note}{X}" for p in PROVIDERS]
-    # plain-width labels so the box stays straight
     rows = []
     for i, p in enumerate(PROVIDERS, 1):
+        note = fit(p.note, WIDTH - 10)
         rows.append((f"{ICON} [{i}] {p.name}", f"{ICON} {PURP}[{i}]{X} {BONE}{B}{p.name}{X}"))
-        rows.append((f"      {p.note}", f"      {DIM}{p.note}{X}"))
-    box("CHOOSE YOUR PORTAL", rows)
-    raw = prompt("portal # (ENTER = 1)")
+        rows.append((f"      {note}", f"      {DIM}{note}{X}"))
+    box("STEP 1 // PICK A MAIL SERVICE", rows)
+    raw = prompt("service # (ENTER = 1)")
     idx = 0 if not raw else (int(raw) - 1 if raw.isdigit() else -1)
     if not 0 <= idx < len(PROVIDERS):
-        err("Invalid portal.")
+        err("Invalid choice.")
         return
     prov = PROVIDERS[idx]
-    del labels
 
     domain = None
     if prov.domains:
         print()
-        d_idx = choose(f"{prov.name.upper()} DOMAINS", prov.domains)
+        d_idx = choose("STEP 2 // PICK A DOMAIN (the part after @)", prov.domains)
         if d_idx is None:
             return
         domain = prov.domains[d_idx]
     handle = None
     if prov.custom_handle:
         print()
-        handle = clean_handle(prompt("name your vessel (ENTER = random)")) or None
+        handle = clean_handle(prompt("STEP 3 // name for your address (ENTER = random)")) or None
     try:
-        spinner("summoning")
+        spinner("creating your temp email")
         st = prov.create(handle, domain)
     except (ApiError, KeyError) as exc:
-        err(f"The ritual failed: {exc}")
-        warn("The service may be down or rate-limiting. Try another portal.")
+        err(f"Could not create the temp email: {fit(exc, 60)}")
+        warn("The service may be down or rate-limiting. Try another mail service.")
         return
     save_session({"provider": prov.key, **st})
-    ok("The vessel awakens.\n")
-    box("VESSEL SUMMONED", [
-        (f"Portal : {prov.name}", f"{DIM}Portal :{X} {BONE}{prov.name}{X}"),
+    ok("Your temp email is ready.\n")
+    box("YOUR NEW TEMP EMAIL", [
+        (f"Service : {prov.name}", f"{DIM}Service :{X} {BONE}{prov.name}{X}"),
         (st["address"], f"{GOLD}{B}{st['address']}{X}"),
     ])
     warn("Not private. Anyone who learns the address can read it.")
-    warn("Banish it from the menu when you are done.")
-    if prompt("open the mailbox now? [Y/n]").lower() != "n":
-        mailbox_view(load_session(), prov)
+    warn("Delete it with option 8 when you are done.")
+    if prompt("open your inbox now? [Y/n]").lower() != "n":
+        if mailbox_view(load_session(), prov):
+            ok("Temp email deleted. Session cleared.")
 
 
 def action_show():
     banner(full=False)
     session, prov = current()
     if session:
-        box("CURRENT VESSEL", [
-            (f"Portal : {prov.name}", f"{DIM}Portal :{X} {BONE}{prov.name}{X}"),
+        box("YOUR TEMP EMAIL", [
+            (f"Service : {prov.name}", f"{DIM}Service :{X} {BONE}{prov.name}{X}"),
             (session["address"], f"{GOLD}{B}{session['address']}{X}"),
         ])
 
 
 def print_inbox(session, messages):
-    print(f"{PURP}VESSEL:{X} {GOLD}{session['address']}{X}   "
-          f"{PURP}MISSIVES:{X} {GOLD}{len(messages)}{X}\n")
+    print(f"{PURP}EMAIL:{X} {GOLD}{fit(session['address'], WIDTH - 30)}{X}   "
+          f"{PURP}MESSAGES:{X} {GOLD}{len(messages)}{X}\n")
     if not messages:
-        info("The void is silent. Nothing has arrived.")
+        info("Inbox is empty. Nothing has arrived yet.")
         return
-    print(f"{DIM}{'#':<4}{'TIME':<21}{'FROM':<26}SUBJECT{X}")
-    print(DPURP + HLINE * 78 + X)
+    subj_w = WIDTH - 40
+    print(f"{DIM}{'#':<4}{'TIME':<12}{'FROM':<22}  SUBJECT{X}")
+    print(DPURP + HLINE * WIDTH + X)
     for n, m in enumerate(messages, 1):
         mark = f"{EMBER}*{X}" if not m["seen"] else " "
-        print(f"{PURP}{n:<4}{X}{m['date']:<21}{m['from'][:24]:<26}{mark} {m['subject']}")
+        date = m["date"][5:16] if len(m["date"]) >= 16 else m["date"]
+        print(f"{PURP}{n:<4}{X}{pad_to(fit(date, 11), 12)}{fitpad(m['from'], 21)} "
+              f"{mark} {fit(m['subject'], subj_w)}")
     print(f"\n{DIM}(* = unread){X}")
 
 
@@ -678,10 +784,10 @@ def action_inbox():
     if not session:
         return
     try:
-        spinner("scrying the inbox")
+        spinner("checking your inbox")
         print_inbox(session, prov.list_messages(session))
     except ApiError as exc:
-        err(f"Failed: {exc}")
+        err(f"Failed: {fit(exc, 60)}")
 
 
 def pick_message(session, prov, label):
@@ -704,31 +810,23 @@ def action_read():
     if not session:
         return
     try:
-        mid = pick_message(session, prov, "unseal missive #")
+        mid = pick_message(session, prov, "open message #")
         if not mid:
             return
-        spinner("breaking the seal")
+        spinner("opening message")
         m = prov.get_message(session, mid)
     except ApiError as exc:
-        err(f"Failed: {exc}")
+        err(f"Failed: {fit(exc, 60)}")
         return
     banner(full=False)
-    print(f"{PURP}FROM   :{X} {m['from']}")
-    print(f"{PURP}SUBJECT:{X} {m['subject']}")
+    print(f"{PURP}FROM   :{X} {fit(m['from'], WIDTH - 10)}")
+    print(f"{PURP}SUBJECT:{X} {fit(m['subject'], WIDTH - 10)}")
     print(f"{PURP}DATE   :{X} {m['date']}")
     print(DPURP + HLINE * WIDTH + X)
-    text = html_to_text(m["body"])
-    print(text)
-    codes = extract_codes(text)
-    links = extract_links(m["body"])
-    if codes:
-        print(f"\n{EMBER}{B}{ICON} POSSIBLE CODES {ICON}{X}")
-        for code in codes:
-            print(f"   {GOLD}{B}{code}{X}")
-    if links:
-        print(f"\n{EMBER}{B}{ICON} LINKS {ICON}{X}")
-        for link in links:
-            print(f"   {PURP}{link}{X}")
+    lines, codes, links = message_lines(m, WIDTH - 2)
+    for text, color in lines:
+        print(f"{color}{text}{X}")
+    info("Tip: option 2 (Mailbox) scrolls long messages and copies codes for you.")
 
 
 def action_raw():
@@ -737,13 +835,13 @@ def action_raw():
     if not session:
         return
     try:
-        mid = pick_message(session, prov, "raw runes of missive #")
+        mid = pick_message(session, prov, "show raw source of message #")
         if mid:
             m = prov.get_message(session, mid)
             print(DPURP + HLINE * WIDTH + X)
-            print(m["body"])
+            print(clean(m["body"], keep_nl=True))
     except ApiError as exc:
-        err(f"Failed: {exc}")
+        err(f"Failed: {fit(exc, 60)}")
 
 
 def action_watch():
@@ -751,7 +849,7 @@ def action_watch():
     session, prov = current()
     if not session:
         return
-    info(f"Watching the veil for {GOLD}{session['address']}{X} -- Ctrl+C to stop")
+    info(f"Watching {GOLD}{fit(session['address'], WIDTH - 40)}{X} for new mail (Ctrl+C to stop)")
     seen = set()
     try:
         while True:
@@ -759,14 +857,14 @@ def action_watch():
                 for m in prov.list_messages(session):
                     if m["id"] not in seen:
                         seen.add(m["id"])
-                        print(f"{CRIM}{B}[ARRIVAL]{X} {m['date']} "
-                              f"{m['from']} :: {GOLD}{m['subject']}{X}")
+                        print(f"{CRIM}{B}[NEW MAIL]{X} {m['date']} {fit(m['from'], 24)} "
+                              f":: {GOLD}{fit(m['subject'], WIDTH - 60)}{X}")
             except ApiError as exc:
-                err(f"Poll failed: {exc}")
+                err(f"Check failed: {fit(exc, 60)}")
             time.sleep(8)
     except KeyboardInterrupt:
         print()
-        info("The watch ends.")
+        info("Stopped watching.")
 
 
 def action_burn():
@@ -774,20 +872,43 @@ def action_burn():
     session, prov = current()
     if not session:
         return
-    if prompt(f"{CRIM}banish {session['address']}? [y/N]{X}").lower() != "y":
+    if prompt(f"{CRIM}delete {fit(session['address'], 40)}? [y/N]{X}").lower() != "y":
         return
-    spinner("banishing")
+    spinner("deleting")
     prov.burn(session)
     SESSION_FILE.unlink(missing_ok=True)
-    ok("The vessel is dust. No trace remains.")
+    ok("Temp email deleted. Session cleared.")
 
 
 # ---------- interactive mailbox (TUI) ----------
 REFRESH_SECONDS = 10
 
 
+@contextlib.contextmanager
+def keyboard():
+    """Single-key mode for the whole TUI session (no echo, no per-key toggling)."""
+    if os.name == "nt":
+        import msvcrt
+        try:
+            yield
+        finally:
+            while msvcrt.kbhit():
+                msvcrt.getwch()
+        return
+    import termios
+    import tty
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        yield
+    finally:
+        termios.tcflush(fd, termios.TCIFLUSH)
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
 def getkey(timeout=None):
-    """Read one keypress. Returns a name like 'up', 'enter', 'q', or None on timeout."""
+    """Read one keypress: 'up', 'enter', 'q', ... or None if the timeout passes."""
     if os.name == "nt":
         import msvcrt
         end = time.time() + timeout if timeout else None
@@ -809,29 +930,22 @@ def getkey(timeout=None):
                 return None
             time.sleep(0.03)
     import select
-    import termios
-    import tty
     fd = sys.stdin.fileno()
-    old = termios.tcgetattr(fd)
-    try:
-        tty.setcbreak(fd)
-        if not select.select([fd], [], [], timeout)[0]:
-            return None
-        ch = os.read(fd, 1).decode("utf-8", "ignore")
-        if ch == "\x1b":
-            seq = ""
-            while select.select([fd], [], [], 0.03)[0] and len(seq) < 4:
-                seq += os.read(fd, 1).decode("utf-8", "ignore")
-            return {"[A": "up", "[B": "down", "[C": "right", "[D": "left",
-                    "[5~": "pgup", "[6~": "pgdn", "[H": "home", "[F": "end",
-                    "[1~": "home", "[4~": "end"}.get(seq, "esc" if not seq else "")
-        if ch in ("\r", "\n"):
-            return "enter"
-        if ch == "\x03":
-            raise KeyboardInterrupt
-        return ch
-    finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    if not select.select([fd], [], [], timeout)[0]:
+        return None
+    ch = os.read(fd, 1).decode("utf-8", "ignore")
+    if ch == "\x1b":
+        seq = ""
+        while select.select([fd], [], [], 0.03)[0] and len(seq) < 4:
+            seq += os.read(fd, 1).decode("utf-8", "ignore")
+        return {"[A": "up", "[B": "down", "[C": "right", "[D": "left",
+                "[5~": "pgup", "[6~": "pgdn", "[H": "home", "[F": "end",
+                "[1~": "home", "[4~": "end"}.get(seq, "esc" if not seq else "")
+    if ch in ("\r", "\n"):
+        return "enter"
+    if ch == "\x03":
+        raise KeyboardInterrupt
+    return ch
 
 
 def copy_to_clipboard(text):
@@ -849,28 +963,30 @@ def copy_to_clipboard(text):
     return False
 
 
-def fit(s, n):
-    s = " ".join(str(s).split())
-    if len(s) <= n:
-        return s
-    return s[:max(0, n - 1)] + ("~" if SAFE else "…")
-
-
-def render(draw):
-    """Draw a whole frame into a buffer, then write it in one go (no flicker)."""
+def render(draw, clear_first=False):
+    """Draw one whole frame in a single write. Never taller than the terminal,
+    every line is cleared to its end, and there is no trailing newline, so the
+    screen can never scroll or leave stale text behind."""
+    refresh_layout()
+    _, rows = term_size()
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         draw()
-    sys.stdout.write("\033[H" + buf.getvalue() + "\033[J")
+    lines = buf.getvalue().split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    lines = lines[:max(1, rows - 1)] or [""]
+    out = ("\033[2J" if clear_first else "") + "\033[H"
+    out += "".join(line + "\033[K\n" for line in lines[:-1]) + lines[-1] + "\033[K\033[J"
+    sys.stdout.write(out)
     sys.stdout.flush()
 
 
 def inbox_row(n, m, selected, fresh, cols):
     flag = "*" if (fresh or not m["seen"]) else " "
     date = m["date"][5:16] if len(m["date"]) >= 16 else m["date"]
-    line = (f"{'>' if selected else ' '}{flag}{n:>3} {fit(date, 11):<11} "
-            f"{fit(m['from'], 18):<18} {fit(m['subject'], cols - 37)}")
-    line = line.ljust(cols)
+    line = (f"{'>' if selected else ' '}{flag}{n:>3} {pad_to(fit(date, 11), 11)} "
+            f"{fitpad(m['from'], 18)} {fitpad(m['subject'], cols - 37)}")
     if selected:
         return line, f"\033[7m{PURP}{line}{X}"
     return line, f"{EMBER if (fresh or not m['seen']) else BONE}{line}{X}"
@@ -878,72 +994,81 @@ def inbox_row(n, m, selected, fresh, cols):
 
 def mailbox_frame(session, prov, messages, cursor, top, visible, status, fresh):
     cols = WIDTH - 4
-    addr, st = session["address"], fit(status, cols - 10)
+    addr, st = fit(session["address"], cols - 10), fit(status, cols - 10)
     box("MAILBOX", [
-        (f"Portal  : {prov.name}", f"{DIM}Portal  :{X} {BONE}{prov.name}{X}"),
-        (f"Address : {addr}", f"{DIM}Address :{X} {GOLD}{B}{addr}{X}"),
+        (f"Service : {prov.name}", f"{DIM}Service :{X} {BONE}{prov.name}{X}"),
+        (f"Email   : {addr}", f"{DIM}Email   :{X} {GOLD}{B}{addr}{X}"),
         (f"Status  : {st}", f"{DIM}Status  : {st}{X}"),
     ])
     head = f"{'':>2}{'#':>3} {'DATE':<11} {'FROM':<18} SUBJECT".ljust(cols)
     rows = [(head, f"{DIM}{head}{X}")]
     if not messages:
-        for text in ("", "The void is silent. Nothing has arrived yet.",
-                     "Use the address above to sign up. This view refreshes itself."):
+        for text in ("", "No messages yet. Waiting for mail...",
+                     fit("Use the email above to sign up somewhere. This screen updates itself.", cols)):
             rows.append((text, f"{DIM}{text}{X}"))
     for i in range(top, min(len(messages), top + visible)):
         m = messages[i]
         rows.append(inbox_row(i + 1, m, i == cursor, m["id"] in fresh, cols))
     box(None, rows)
-    keys = "UP/DN select  ENTER open  R refresh  A copy address  B burn  Q back"
+    keys = fit("UP/DN pick  ENTER read  R refresh  A copy email  B delete  Q back", WIDTH)
     print(f"{DIM}{keys.center(WIDTH)}{X}")
 
 
 def message_lines(m, width):
-    text = html_to_text(m["body"])
+    text = clean(html_to_text(m["body"]), keep_nl=True)
     codes, links = extract_codes(text), extract_links(m["body"])
     lines = []
-    for para in text.splitlines():
-        for w in textwrap.wrap(para, width, break_long_words=True,
-                               break_on_hyphens=False) or [""]:
+    for para in text.split("\n"):
+        for w in wrap_dw(para, width):
             lines.append((w, BONE))
     if codes:
         lines += [("", ""), (f"{ICON} POSSIBLE CODES {ICON}", EMBER + B)]
-        lines += [("   " + c, GOLD + B) for c in codes]
+        lines += [("   " + fit(c, width - 3), GOLD + B) for c in codes]
     if links:
         lines += [("", ""), (f"{ICON} LINKS {ICON}", EMBER + B)]
         for link in links:
-            lines += [("   " + w, PURP) for w in textwrap.wrap(
-                link, width - 3, break_long_words=True, break_on_hyphens=False)]
+            lines += [("   " + w, PURP) for w in wrap_dw(link, width - 3)]
     return lines, codes, links
 
 
 def message_view(m):
-    width = WIDTH - 4
-    lines, codes, links = message_lines(m, width)
-    pos, status = 0, ""
+    pos, status, size = 0, "", None
+    lines, codes, links = [], [], []
+    dirty = wipe = True
+    view = 5
     while True:
-        view = max(5, shutil.get_terminal_size((80, 24)).lines - 10)
-        pos = max(0, min(pos, max(0, len(lines) - view)))
+        if term_size() != size:
+            size = term_size()
+            refresh_layout()
+            lines, codes, links = message_lines(m, WIDTH - 4)
+            dirty = wipe = True
+        if dirty:
+            view = max(3, size[1] - 9)
+            pos = max(0, min(pos, max(0, len(lines) - view)))
 
-        def draw():
-            print(f"{PURP}FROM   :{X} {fit(m['from'], WIDTH - 10)}")
-            print(f"{PURP}SUBJECT:{X} {fit(m['subject'], WIDTH - 10)}")
-            print(f"{PURP}DATE   :{X} {m['date']}")
-            print(DPURP + HLINE * WIDTH + X)
-            window = lines[pos:pos + view]
-            for text, color in window:
-                print(f"  {color}{text}{X}")
-            for _ in range(view - len(window)):
-                print()
-            print(DPURP + HLINE * WIDTH + X)
-            end = min(len(lines), pos + view)
-            keys = "UP/DN scroll  PGUP/PGDN page  Y copy code  L copy link  Q back"
-            print(f"{DIM}{keys.center(WIDTH)}{X}")
-            print(f"{DIM}lines {min(pos + 1, len(lines))}-{end} of {len(lines)}{X}  "
-                  f"{EMBER}{status}{X}\033[K")
+            def draw():
+                print(f"{PURP}FROM   :{X} {fit(m['from'], WIDTH - 10)}")
+                print(f"{PURP}SUBJECT:{X} {fit(m['subject'], WIDTH - 10)}")
+                print(f"{PURP}DATE   :{X} {m['date']}")
+                print(DPURP + HLINE * WIDTH + X)
+                window = lines[pos:pos + view]
+                for text, color in window:
+                    print(f"  {color}{text}{X}")
+                for _ in range(view - len(window)):
+                    print()
+                print(DPURP + HLINE * WIDTH + X)
+                keys = fit("UP/DN scroll  PGUP/PGDN page  Y copy code  L copy link  Q back", WIDTH)
+                print(f"{DIM}{keys.center(WIDTH)}{X}")
+                end = min(len(lines), pos + view)
+                print(f"{DIM}lines {min(pos + 1, len(lines))}-{end} of {len(lines)}{X}  "
+                      f"{EMBER}{status}{X}")
 
-        render(draw)
-        key = getkey()
+            render(draw, clear_first=wipe)
+            dirty = wipe = False
+        key = getkey(timeout=1)
+        if key is None:
+            continue
+        dirty = True
         status = ""
         if key in ("q", "esc", "left", "b"):
             return
@@ -974,99 +1099,121 @@ def message_view(m):
 
 
 def mailbox_view(session, prov):
-    if not sys.stdin.isatty():
-        err("The interactive mailbox needs a real terminal.")
-        return
+    """Full-screen live inbox. Returns True if the user deleted the temp email."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        err("The interactive inbox needs a real terminal window.")
+        if os.name == "nt":
+            info("Use Windows Terminal, PowerShell or cmd. In Git Bash run: winpty python dreadmail.py")
+        return False
     messages, cursor, top = [], 0, 0
     fresh, known = set(), None
-    status, refresh = "loading...", True
-    sys.stdout.write("\033[?25l")
-    clear()
+    status, last_sync, size = "loading...", 0.0, None
+    refresh = dirty = wipe = True
+    visible = 5
+    burned = False
+    sys.stdout.write("\033[?1049h\033[?25l")  # alternate screen + hide cursor
+    sys.stdout.flush()
     try:
-        while True:
-            if refresh:
-                try:
-                    latest = prov.list_messages(session)
-                    ids = {m["id"] for m in latest}
-                    if known is not None:
-                        fresh |= ids - known
-                    known, messages = ids, latest
-                    status = (f"synced {datetime.now():%H:%M:%S} - {len(messages)} "
-                              f"missive(s) - auto-refresh {REFRESH_SECONDS}s")
-                except ApiError as exc:
-                    status = f"sync failed: {exc}"
-                refresh = False
-            lines = shutil.get_terminal_size((80, 24)).lines
-            visible = max(3, lines - 13)
-            cursor = max(0, min(cursor, len(messages) - 1)) if messages else 0
-            top = max(0, min(top, max(0, len(messages) - visible)))
-            if cursor < top:
-                top = cursor
-            elif cursor >= top + visible:
-                top = cursor - visible + 1
-            render(lambda: mailbox_frame(session, prov, messages, cursor, top,
-                                         visible, status, fresh))
-            key = getkey(timeout=REFRESH_SECONDS)
-            if key is None or key == "r":
-                refresh = True
-            elif key in ("q", "esc", "left"):
-                return
-            elif key in ("down", "j"):
-                cursor += 1
-            elif key in ("up", "k"):
-                cursor -= 1
-            elif key == "home":
-                cursor = 0
-            elif key == "end":
-                cursor = len(messages) - 1
-            elif key == "a":
-                status = ("address copied to clipboard"
-                          if copy_to_clipboard(session["address"])
-                          else "no clipboard tool found")
-            elif key in ("enter", "right", "o") and messages:
-                m = messages[cursor]
-                try:
-                    full = prov.get_message(session, m["id"])
-                except ApiError as exc:
-                    status = f"could not open: {exc}"
+        with keyboard():
+            while True:
+                if refresh or time.time() - last_sync >= REFRESH_SECONDS:
+                    try:
+                        latest = prov.list_messages(session)
+                        ids = {m["id"] for m in latest}
+                        if known is not None:
+                            fresh |= ids - known
+                        known, messages = ids, latest
+                        status = (f"synced {datetime.now():%H:%M:%S} - {len(messages)} "
+                                  f"message(s) - auto-refresh {REFRESH_SECONDS}s")
+                    except ApiError as exc:
+                        status = f"sync failed: {exc}"
+                    last_sync, refresh, dirty = time.time(), False, True
+                if term_size() != size:
+                    size = term_size()
+                    dirty = wipe = True
+                if dirty:
+                    visible = max(3, size[1] - 12)
+                    cursor = max(0, min(cursor, len(messages) - 1)) if messages else 0
+                    top = max(0, min(top, max(0, len(messages) - visible)))
+                    if cursor < top:
+                        top = cursor
+                    elif cursor >= top + visible:
+                        top = cursor - visible + 1
+                    render(lambda: mailbox_frame(session, prov, messages, cursor, top,
+                                                 visible, status, fresh), clear_first=wipe)
+                    dirty = wipe = False
+                key = getkey(timeout=1)
+                if key is None:
                     continue
-                fresh.discard(m["id"])
-                m["seen"] = True
-                message_view(full)
-                clear()
-            elif key == "b":
-                status = "BURN this vessel? press Y to confirm, any other key cancels"
-                render(lambda: mailbox_frame(session, prov, messages, cursor, top,
-                                             visible, status, fresh))
-                if getkey() == "y":
-                    prov.burn(session)
-                    SESSION_FILE.unlink(missing_ok=True)
-                    return
-                status = "burn cancelled"
+                dirty = True
+                if key in ("q", "esc", "left"):
+                    break
+                elif key in ("down", "j"):
+                    cursor += 1
+                elif key in ("up", "k"):
+                    cursor -= 1
+                elif key == "pgdn":
+                    cursor += visible
+                elif key == "pgup":
+                    cursor -= visible
+                elif key == "home":
+                    cursor = 0
+                elif key == "end":
+                    cursor = len(messages) - 1
+                elif key == "r":
+                    refresh = True
+                    status = "refreshing..."
+                elif key == "a":
+                    status = ("email address copied to clipboard"
+                              if copy_to_clipboard(session["address"])
+                              else "no clipboard tool found")
+                elif key in ("enter", "right", "o") and messages:
+                    m = messages[cursor]
+                    try:
+                        full = prov.get_message(session, m["id"])
+                    except ApiError as exc:
+                        status = f"could not open: {exc}"
+                        continue
+                    fresh.discard(m["id"])
+                    m["seen"] = True
+                    message_view(full)
+                    wipe = True
+                elif key == "b":
+                    status = "Delete this temp email? Press Y to confirm, any other key cancels"
+                    render(lambda: mailbox_frame(session, prov, messages, cursor, top,
+                                                 visible, status, fresh))
+                    if getkey() == "y":
+                        prov.burn(session)
+                        SESSION_FILE.unlink(missing_ok=True)
+                        burned = True
+                        break
+                    status = "delete cancelled"
     finally:
-        sys.stdout.write("\033[?25h")
-        clear()
+        sys.stdout.write("\033[?25h\033[?1049l")
+        sys.stdout.flush()
+    return burned
 
 
 def action_mailbox():
     session, prov = current()
     if session:
-        mailbox_view(session, prov)
+        return mailbox_view(session, prov)
+    return False
 
 
 def quick_summon():
     """Summon the first portal that works. Used by --quick and first-run."""
     for prov in PROVIDERS:
         try:
-            spinner(f"summoning via {prov.name}")
+            spinner(f"creating email via {prov.name}")
             st = prov.create(None, prov.domains[0] if prov.domains else None)
         except (ApiError, KeyError):
-            warn(f"{prov.name} did not answer, trying the next portal")
+            warn(f"{prov.name} did not answer, trying the next service")
             continue
         save_session({"provider": prov.key, **st})
-        ok(f"Vessel ready: {GOLD}{B}{st['address']}{X}  ({prov.name})")
+        ok(f"Your temp email: {GOLD}{B}{st['address']}{X}  ({prov.name})")
         return True
-    err("Every portal failed. Check your connection and try again.")
+    err("Every mail service failed. Check your connection and try again.")
     return False
 
 
@@ -1074,7 +1221,7 @@ def doctor():
     ok(f"Python {sys.version.split()[0]}")
     if sys.version_info < (3, 8):
         err("Python 3.8 or newer is required.")
-    print(f"{PURP}Mail portals{X} (creates and deletes a throwaway mailbox on each):")
+    print(f"{PURP}Mail services{X} (creates and deletes a throwaway mailbox on each):")
     for prov in PROVIDERS:
         try:
             st = prov.create(None, prov.domains[0] if prov.domains else None)
@@ -1234,10 +1381,10 @@ def action_vpn():
             tag, tcol = " [not found]", f" {DIM}[not found]{X}"
         rows.append((f"{ICON} [{i}] {v['name']}{tag}",
                      f"{ICON} {PURP}[{i}]{X} {v['name']}{tcol}"))
-    box("SHADOW GATE // VPN", rows)
+    box("SHADOW GATE // CONNECT A VPN", rows)
     print(f"{DIM}Wraps the official VPN client already on your machine. It does not")
     print(f"include a VPN or handle your login. Install your provider's CLI first.{X}\n")
-    raw = prompt("gate # (ENTER = back)")
+    raw = prompt("VPN # (ENTER = back)")
     if not raw.isdigit() or not 1 <= int(raw) <= len(VPNS):
         return
     vpn = VPNS[int(raw) - 1]
@@ -1256,7 +1403,7 @@ def action_vpn():
             (f"{ICON} [4] Check public IP", f"{ICON} {PURP}[4]{X} Check public IP"),
             (f"{ICON} [0] Back", f"{ICON} {CRIM}[0]{X} Back"),
         ])
-        choice = prompt("shadow gate")
+        choice = prompt("choose")
         if choice == "1":
             vpn_connect(vpn, state)
         elif choice == "2":
@@ -1264,7 +1411,7 @@ def action_vpn():
         elif choice == "3":
             vpn_status(vpn, state)
         elif choice == "4":
-            spinner("asking the oracle")
+            spinner("checking your public IP")
             info(f"Public IP: {GOLD}{public_ip()}{X}")
         elif choice == "0":
             return
@@ -1273,46 +1420,65 @@ def action_vpn():
 
 
 # ---------- menu ----------
+# (key, edgy name, plain-English description)
 MENU_ITEMS = [
-    ("1", "Summon a vessel (pick a mail portal)"),
-    ("2", "Open the mailbox (interactive inbox)"),
-    ("3", "Reveal the current vessel"),
-    ("4", "Scry the inbox (plain list)"),
-    ("5", "Unseal a missive (full text, codes, links)"),
-    ("6", "Raw runes of a missive"),
-    ("7", "Watch the veil for new arrivals"),
-    ("8", "Banish the vessel (burn it)"),
-    ("9", "Shadow gate (connect a VPN)"),
-    ("0", "Depart"),
+    ("1", "Summon", "Create a new temp email address"),
+    ("2", "Mailbox", "Open your inbox (live, interactive)"),
+    ("3", "Identity", "Show the temp email you are using"),
+    ("4", "Scry", "Quick inbox list (not interactive)"),
+    ("5", "Unseal", "Read one message in full, find codes"),
+    ("6", "Raw Runes", "Show a message's raw source / HTML"),
+    ("7", "Watch", "Alert me when new mail arrives"),
+    ("8", "Banish", "Delete your temp email (burn it)"),
+    ("9", "Shadow Gate", "Connect a VPN to hide your IP"),
+    ("0", "Depart", "Exit DREADMAIL"),
 ]
 
 
 def show_menu():
+    _, rows_avail = term_size()
+    compact = rows_avail < 34
     session = load_session()
     prov = PROVIDER_MAP.get(session.get("provider")) if session else None
     if session and prov:
-        rows = [(prov.name, f"{DIM}{prov.name}{X}"),
-                (session["address"], f"{GOLD}{B}{session['address']}{X}")]
+        if compact:
+            line = fit(f"Your temp email: {session['address']}  ({prov.name})", WIDTH)
+            print(f"{GOLD}{B}{line}{X}")
+        else:
+            box("YOUR CURRENT TEMP EMAIL", [
+                (f"Service : {prov.name}", f"{DIM}Service :{X} {BONE}{prov.name}{X}"),
+                (session["address"], f"{GOLD}{B}{session['address']}{X}"),
+            ])
     else:
-        msg = "NO VESSEL - summon one with option 1"
-        rows = [(msg, f"{DIM}{msg}{X}")]
-    box("ACTIVE VESSEL", rows)
-    print()
+        msg = "No temp email yet. Press 1 to create one."
+        if compact:
+            print(f"{EMBER}{msg}{X}")
+        else:
+            box("YOUR CURRENT TEMP EMAIL", [(msg, f"{EMBER}{msg}{X}")])
+    if not compact:
+        print()
+    tight = rows_avail < 24
     rows = []
-    for key, label in MENU_ITEMS:
+    if not tight:
+        hint = fit("Type a number and press ENTER. New here? Press 1, then 2.", WIDTH - 4)
+        rows.append((hint, f"{DIM}{hint}{X}"))
+    for key, name, desc in MENU_ITEMS:
         color = CRIM if key == "0" else PURP
-        rows.append((f"{ICON} [{key}] {label}", f"{ICON} {color}[{key}]{X} {label}"))
-    box("THE CRYPT", rows)
-    note = "For educational purposes only. See DISCLAIMER.md."
-    print(f"{DIM}{note.center(WIDTH)}{X}")
+        desc = fit(desc, WIDTH - 22)
+        plain = f"{ICON} [{key}] {name:<12}{desc}"
+        rows.append((plain, f"{ICON} {color}[{key}]{X} {color}{B}{name:<12}{X}{BONE}{desc}{X}"))
+    box("MAIN MENU // THE CRYPT", rows)
+    if not tight:
+        note = fit("For educational purposes only. See DISCLAIMER.md.", WIDTH)
+        print(f"{DIM}{note.center(WIDTH)}{X}")
 
 
 def cli():
     try:
         main()
     except KeyboardInterrupt:
-        sys.stdout.write("\033[?25h")
-        print(f"\n{CRIM}[!] The ritual was interrupted.{X}")
+        sys.stdout.write("\033[?25h\033[?1049l")
+        print(f"\n{CRIM}[!] Interrupted.{X}")
 
 
 def main():
@@ -1333,13 +1499,17 @@ def main():
     }
     if not load_session():
         banner(full=False)
-        if QUICK or prompt("No vessel yet. Summon one now? [Y/n]").lower() != "n":
+        if QUICK or prompt("You don't have a temp email yet. Create one now? [Y/n]").lower() != "n":
             print()
             if quick_summon():
                 time.sleep(1.2)
-                action_mailbox()
+                if action_mailbox():
+                    ok("Temp email deleted. Session cleared.")
+                    pause()
     elif QUICK:
-        action_mailbox()
+        if action_mailbox():
+            ok("Temp email deleted. Session cleared.")
+            pause()
     while True:
         banner()
         show_menu()
@@ -1353,11 +1523,13 @@ def main():
             break
         action = actions.get(choice)
         if not action:
-            err("Unknown incantation.")
-            time.sleep(0.8)
+            err("Unknown option. Type a number from the menu.")
+            time.sleep(0.9)
             continue
-        action()
-        if choice != "2":
+        result = action()
+        if choice == "2" and result:
+            ok("Temp email deleted. Session cleared.")
+        if choice != "2" or result:
             pause()
 
 
