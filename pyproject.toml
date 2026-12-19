@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dreadmail"
+version = "1.0.0"
+description = "Dark-fantasy terminal client for free disposable email, with an interactive inbox."
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = []
+keywords = ["disposable-email", "temp-mail", "cli", "tui", "privacy"]
+
+[project.scripts]
+dreadmail = "dreadmail:cli"
+
+[tool.setuptools]
+py-modules = ["dreadmail"]
