@@ -9,8 +9,6 @@ venv/
 
 # Local session data (never commit)
 .dreadmail_session.json
-.dreadmail_vpn.json
-.dreadmail_openvpn.pid
 
 # Editors / OS
 .vscode/

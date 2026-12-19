@@ -4,7 +4,7 @@ For educational purposes only. See DISCLAIMER.md.
 
 Stdlib only (Python 3.8+).  Run:  python3 dreadmail.py
 Flags:  --quick     summon a mailbox and open the inbox immediately
-        --doctor    check your setup (portals, VPN clients, clipboard)
+        --doctor    check your setup (mail services, clipboard)
         --safe      plain ASCII glyphs (use if skulls/boxes look crooked)
         --no-intro  skip the opening animation
 
@@ -19,7 +19,6 @@ import os
 import random
 import re
 import secrets
-import shlex
 import shutil
 import subprocess
 import sys
@@ -34,8 +33,6 @@ from pathlib import Path
 
 USER_AGENT = "dreadmail/1.0"
 SESSION_FILE = Path.home() / ".dreadmail_session.json"
-VPN_FILE = Path.home() / ".dreadmail_vpn.json"
-OPENVPN_PID = Path.home() / ".dreadmail_openvpn.pid"
 
 SAFE = "--safe" in sys.argv or bool(os.environ.get("DREADMAIL_SAFE"))
 NO_INTRO = "--no-intro" in sys.argv
@@ -1229,194 +1226,8 @@ def doctor():
             ok(f"{prov.name}")
         except (ApiError, KeyError) as exc:
             err(f"{prov.name}: {exc}")
-    print(f"\n{PURP}VPN clients{X} (optional):")
-    for v in VPNS:
-        if v["bin"] is None:
-            continue
-        if shutil.which(v["bin"]):
-            ok(f"{v['name']}")
-        else:
-            info(f"{v['name']}: not installed - {v['url']}")
     print(f"\n{PURP}Terminal{X}: UTF-8 skulls need a modern font. If art looks crooked, run with --safe.")
     print(f"Clipboard: {'available' if any(shutil.which(c) for c in ('clip','pbcopy','wl-copy','xclip','xsel')) else 'no tool found (install xclip or wl-clipboard to copy codes)'}")
-
-
-# ---------- VPN gate ----------
-def priv(cmd):
-    """Prefix sudo on Unix when not already root."""
-    if os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0):
-        return cmd
-    return ["sudo"] + cmd
-
-
-VPNS = [
-    {"key": "wireguard", "name": "WireGuard (open source)", "bin": "wg-quick",
-     "config": True, "root": True,
-     "up": ["wg-quick", "up", "{cfg}"], "down": ["wg-quick", "down", "{cfg}"],
-     "status": ["wg", "show"], "url": "wireguard.com/install"},
-    {"key": "openvpn", "name": "OpenVPN (open source)", "bin": "openvpn",
-     "config": True, "root": True,
-     "up": ["openvpn", "--config", "{cfg}", "--daemon", "--writepid", str(OPENVPN_PID)],
-     "down": None, "status": None, "url": "openvpn.net/community"},
-    {"key": "mullvad", "name": "Mullvad VPN", "bin": "mullvad",
-     "up": ["mullvad", "connect"], "down": ["mullvad", "disconnect"],
-     "status": ["mullvad", "status"], "url": "mullvad.net/download"},
-    {"key": "proton", "name": "Proton VPN", "bin": "protonvpn-cli",
-     "up": ["protonvpn-cli", "connect", "--fastest"],
-     "down": ["protonvpn-cli", "disconnect"],
-     "status": ["protonvpn-cli", "status"], "url": "protonvpn.com/download-linux"},
-    {"key": "nord", "name": "NordVPN", "bin": "nordvpn",
-     "up": ["nordvpn", "connect"], "down": ["nordvpn", "disconnect"],
-     "status": ["nordvpn", "status"], "url": "nordvpn.com/download/linux"},
-    {"key": "express", "name": "ExpressVPN", "bin": "expressvpn",
-     "up": ["expressvpn", "connect"], "down": ["expressvpn", "disconnect"],
-     "status": ["expressvpn", "status"], "url": "expressvpn.com/vpn-software/vpn-linux"},
-    {"key": "pia", "name": "Private Internet Access", "bin": "piactl",
-     "up": ["piactl", "connect"], "down": ["piactl", "disconnect"],
-     "status": ["piactl", "get", "connectionstate"], "url": "privateinternetaccess.com/download"},
-    {"key": "windscribe", "name": "Windscribe", "bin": "windscribe-cli",
-     "up": ["windscribe-cli", "connect"], "down": ["windscribe-cli", "disconnect"],
-     "status": ["windscribe-cli", "status"], "url": "windscribe.com/guides/linux"},
-    {"key": "custom", "name": "Custom (your own commands)", "bin": None,
-     "up": None, "down": None, "status": None, "url": ""},
-]
-
-
-def run_cmd(cmd):
-    print(f"{DIM}$ {' '.join(cmd)}{X}")
-    try:
-        subprocess.run(cmd, check=False)
-    except FileNotFoundError:
-        err(f"Command not found: {cmd[0]}")
-    except KeyboardInterrupt:
-        warn("Interrupted.")
-
-
-def public_ip():
-    try:
-        d = http("GET", "https://api.ipify.org?format=json")
-        return d["ip"] if isinstance(d, dict) else str(d)
-    except (ApiError, KeyError) as exc:
-        return f"unknown ({exc})"
-
-
-def load_vpn_state():
-    try:
-        return json.loads(VPN_FILE.read_text())
-    except (OSError, json.JSONDecodeError):
-        return {}
-
-
-def fill(cmd, cfg):
-    return [part.replace("{cfg}", cfg or "") for part in cmd]
-
-
-def vpn_connect(vpn, state):
-    cfg = state.get("cfg")
-    if vpn.get("config"):
-        cfg = os.path.expanduser(prompt("path to your .conf / .ovpn file"))
-        if not cfg or not Path(cfg).is_file():
-            err("Config file not found.")
-            return
-    if vpn["key"] == "custom":
-        state["custom_up"] = prompt("connect command")
-        state["custom_down"] = prompt("disconnect command")
-        state["custom_status"] = prompt("status command (optional)")
-        if not state["custom_up"]:
-            return
-        cmd = shlex.split(state["custom_up"])
-    else:
-        cmd = fill(vpn["up"], cfg)
-        if vpn.get("root"):
-            cmd = priv(cmd)
-    run_cmd(cmd)
-    state.update({"vpn": vpn["key"], "cfg": cfg})
-    VPN_FILE.write_text(json.dumps(state))
-    ok("Command sent. Check status / public IP to confirm the tunnel is up.")
-
-
-def vpn_disconnect(vpn, state):
-    if vpn["key"] == "custom":
-        if not state.get("custom_down"):
-            err("No disconnect command stored. Connect through 'Custom' first.")
-            return
-        run_cmd(shlex.split(state["custom_down"]))
-    elif vpn["key"] == "openvpn":
-        try:
-            pid = OPENVPN_PID.read_text().strip()
-        except OSError:
-            err("No OpenVPN process recorded by dreadmail.")
-            return
-        run_cmd(priv(["kill", pid]))
-    else:
-        cmd = fill(vpn["down"], state.get("cfg"))
-        if vpn.get("root"):
-            cmd = priv(cmd)
-        run_cmd(cmd)
-    ok("Disconnect command sent.")
-
-
-def vpn_status(vpn, state):
-    if vpn["key"] == "custom":
-        if state.get("custom_status"):
-            run_cmd(shlex.split(state["custom_status"]))
-        else:
-            info("No status command stored.")
-    elif vpn.get("status"):
-        cmd = fill(vpn["status"], state.get("cfg"))
-        run_cmd(priv(cmd) if vpn.get("root") else cmd)
-    else:
-        info("This client has no status command. Use 'Check public IP'.")
-
-
-def action_vpn():
-    banner(full=False)
-    rows = []
-    for i, v in enumerate(VPNS, 1):
-        if v["bin"] is None:
-            tag, tcol = "", ""
-        elif shutil.which(v["bin"]):
-            tag, tcol = " [installed]", f" {GOLD}[installed]{X}"
-        else:
-            tag, tcol = " [not found]", f" {DIM}[not found]{X}"
-        rows.append((f"{ICON} [{i}] {v['name']}{tag}",
-                     f"{ICON} {PURP}[{i}]{X} {v['name']}{tcol}"))
-    box("SHADOW GATE // CONNECT A VPN", rows)
-    print(f"{DIM}Wraps the official VPN client already on your machine. It does not")
-    print(f"include a VPN or handle your login. Install your provider's CLI first.{X}\n")
-    raw = prompt("VPN # (ENTER = back)")
-    if not raw.isdigit() or not 1 <= int(raw) <= len(VPNS):
-        return
-    vpn = VPNS[int(raw) - 1]
-    if vpn["bin"] and not shutil.which(vpn["bin"]):
-        err(f"'{vpn['bin']}' is not installed.")
-        if vpn["url"]:
-            info(f"Get it at {vpn['url']}")
-        return
-    state = load_vpn_state()
-    while True:
-        print()
-        box(vpn["name"].upper(), [
-            (f"{ICON} [1] Connect", f"{ICON} {PURP}[1]{X} Connect"),
-            (f"{ICON} [2] Disconnect", f"{ICON} {PURP}[2]{X} Disconnect"),
-            (f"{ICON} [3] Status", f"{ICON} {PURP}[3]{X} Status"),
-            (f"{ICON} [4] Check public IP", f"{ICON} {PURP}[4]{X} Check public IP"),
-            (f"{ICON} [0] Back", f"{ICON} {CRIM}[0]{X} Back"),
-        ])
-        choice = prompt("choose")
-        if choice == "1":
-            vpn_connect(vpn, state)
-        elif choice == "2":
-            vpn_disconnect(vpn, state)
-        elif choice == "3":
-            vpn_status(vpn, state)
-        elif choice == "4":
-            spinner("checking your public IP")
-            info(f"Public IP: {GOLD}{public_ip()}{X}")
-        elif choice == "0":
-            return
-        else:
-            err("Unknown command.")
 
 
 # ---------- menu ----------
@@ -1430,7 +1241,6 @@ MENU_ITEMS = [
     ("6", "Raw Runes", "Show a message's raw source / HTML"),
     ("7", "Watch", "Alert me when new mail arrives"),
     ("8", "Banish", "Delete your temp email (burn it)"),
-    ("9", "Shadow Gate", "Connect a VPN to hide your IP"),
     ("0", "Depart", "Exit DREADMAIL"),
 ]
 
@@ -1495,7 +1305,7 @@ def main():
     actions = {
         "1": action_summon, "2": action_mailbox, "3": action_show,
         "4": action_inbox, "5": action_read, "6": action_raw,
-        "7": action_watch, "8": action_burn, "9": action_vpn,
+        "7": action_watch, "8": action_burn,
     }
     if not load_session():
         banner(full=False)

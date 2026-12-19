@@ -24,7 +24,7 @@
 
 > **For educational purposes only.** Use it responsibly and legally. See [DISCLAIMER.md](DISCLAIMER.md).
 
-A dark-fantasy terminal client for free disposable email. Pick a mail service, create a throwaway address, read the messages (activation codes and links included), then delete it when you're done. It can also drive the VPN client you already have installed.
+A dark-fantasy terminal client for free disposable email. Pick a mail service, create a throwaway address, read the messages (activation codes and links included), then delete it when you're done. 
 
 **Zero dependencies.** Python standard library only.
 
@@ -43,7 +43,6 @@ A dark-fantasy terminal client for free disposable email. Pick a mail service, c
 - **Copy to clipboard:** one key copies your address, the activation code, or the first link
 - Plain-list inbox, full-message reader, raw source view, and a live new-mail watcher for terminals that can't run the full-screen view
 - Message reader shows the **full text**, and pulls out **possible activation codes** and **every link**
-- **Shadow gate:** connect and disconnect a VPN through the official client for WireGuard, OpenVPN, Mullvad, Proton VPN, NordVPN, ExpressVPN, Private Internet Access, Windscribe, or your own custom commands. It also checks your public IP.
 - Dark-fantasy interface: rune rain intro, skull and title art, boxed menus
 - Your current temp email is saved between runs in `~/.dreadmail_session.json`
 
@@ -52,7 +51,6 @@ A dark-fantasy terminal client for free disposable email. Pick a mail service, c
 - **Python 3.8 or newer**
 - An internet connection
 - A UTF-8 terminal (Windows Terminal, iTerm, GNOME Terminal, Kitty, etc.)
-- *Optional, for the VPN gate:* the VPN client for your provider, installed and logged in
 
 There are no third-party Python packages. `requirements.txt` exists only for tools that expect one.
 
@@ -89,14 +87,14 @@ python3 dreadmail.py
 
 `--quick` summons a throwaway mailbox on the first working mail service and drops you straight into the interactive inbox. Run `dreadmail --doctor` any time to check your setup.
 
-DREADMAIL never installs software on your machine. The optional VPN clients are third-party tools that need admin rights and your account, so install those yourself. `--doctor` and the Shadow gate tell you what's missing and where to get it.
+DREADMAIL never installs software on your machine. It needs nothing beyond Python.
 
 Flags:
 
 | Flag | Effect |
 |---|---|
 | `--quick` | Summon a mailbox (or reuse your current one) and open the interactive inbox immediately. |
-| `--doctor` | Check Python, test every mail service, list which VPN clients are installed, check the clipboard tool. |
+| `--doctor` | Check Python, test every mail service, check the clipboard tool. |
 | `--safe` | Plain ASCII glyphs. Use it if the skulls or boxes look crooked in your terminal or font. |
 | `--no-intro` | Skip the opening animation. |
 
@@ -139,33 +137,11 @@ Each option has a dark name and a plain description, shown right in the menu.
 | `6` | **Raw Runes** | Show a message's raw source / HTML |
 | `7` | **Watch** | Print an alert whenever new mail arrives (Ctrl+C to stop) |
 | `8` | **Banish** | Delete your temp email and clear the saved session |
-| `9` | **Shadow Gate** | Connect a VPN to hide your IP address |
 | `0` | **Depart** | Exit |
 
 Typical use: `1` to create an address, use it to sign up somewhere, `2` to watch the inbox and read the email, `y` to copy the code, then `b` (or `8`) to delete it.
 
 The screen adapts to your terminal size, so the menu never overflows a small window. Terminals of 60x24 or larger are comfortable.
-## Shadow gate (VPN)
-
-Option `9` lists the supported clients and tags each one `[installed]` or `[not found]`. For the one you pick you can connect, disconnect, check status, and check your public IP.
-
-| Client | Command used |
-|---|---|
-| WireGuard | `wg-quick up/down <your .conf>` (uses `sudo`) |
-| OpenVPN | `openvpn --config <your .ovpn> --daemon` (uses `sudo`) |
-| Mullvad | `mullvad connect/disconnect/status` |
-| Proton VPN | `protonvpn-cli connect --fastest` / `disconnect` / `status` |
-| NordVPN | `nordvpn connect/disconnect/status` |
-| ExpressVPN | `expressvpn connect/disconnect/status` |
-| Private Internet Access | `piactl connect/disconnect` |
-| Windscribe | `windscribe-cli connect/disconnect/status` |
-| Custom | you type the connect, disconnect, and status commands |
-
-Important:
-- DREADMAIL **does not include a VPN** and never touches your credentials. It only runs your provider's own command-line client, so install it and log in first.
-- Those command lines are written from each provider's documented CLI and **have not all been tested**. Vendors change their CLIs, so use "Custom" if one fails.
-- A VPN does not make you anonymous by itself. Verify with "Check public IP".
-
 ## Limitations
 
 - Disposable inboxes are **not private** and are deleted after a short time. Never use them for anything sensitive.
@@ -188,7 +164,6 @@ Important:
 | Garbled `[38;5;...m` text | Your terminal doesn't support ANSI colors. Use Windows Terminal or a modern terminal. |
 | "Could not create the temp email" | The service may be down, rate-limiting, or the name is taken. Try another service or name. |
 | No code detected | Read the full text in the mailbox, or use option `6` for the raw body. |
-| VPN command not found | Install the provider's CLI, or use the Custom gate. |
 
 ## Contributing
 
